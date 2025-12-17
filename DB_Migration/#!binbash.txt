@@ -1,0 +1,84 @@
+#!/bin/bash
+
+############################
+# CONFIGURATION (EDIT ME)
+############################
+
+# MSSQL connection
+MSSQL_HOST="MSSQL_HOST_PLACEHOLDER"
+MSSQL_PORT="1433"
+MSSQL_DB="MSSQL_DB_NAME"
+MSSQL_USER="MSSQL_USERNAME"
+MSSQL_PASS="MSSQL_PASSWORD"
+
+# MySQL connection
+MYSQL_HOST="MYSQL_HOST_PLACEHOLDER"
+MYSQL_PORT="3306"
+MYSQL_DB="MYSQL_DB_NAME"
+MYSQL_USER="MYSQL_USERNAME"
+MYSQL_PASS="MYSQL_PASSWORD"
+
+# Migration settings
+TABLE_NAME="TABLE_NAME_HERE"
+PRIMARY_KEY="PRIMARY_KEY_COLUMN"
+CHUNK_SIZE=50000
+
+# Log file
+LOG_FILE="/var/log/migration_${TABLE_NAME}.log"
+echo "=== Migration started at $(date) ===" >> $LOG_FILE
+
+############################
+# SCRIPT LOGIC
+############################
+
+echo "[INFO] Getting MIN and MAX primary key..." | tee -a $LOG_FILE
+
+MIN_ID=$(sqlcmd -S $MSSQL_HOST,$MSSQL_PORT -d $MSSQL_DB -U $MSSQL_USER -P $MSSQL_PASS -h -1 -Q "SELECT MIN($PRIMARY_KEY) FROM $TABLE_NAME")
+MAX_ID=$(sqlcmd -S $MSSQL_HOST,$MSSQL_PORT -d $MSSQL_DB -U $MSSQL_USER -P $MSSQL_PASS -h -1 -Q "SELECT MAX($PRIMARY_KEY) FROM $TABLE_NAME")
+
+if [ -z "$MIN_ID" ] || [ -z "$MAX_ID" ]; then
+    echo "[ERROR] Could not determine MIN or MAX ID. Exiting." | tee -a $LOG_FILE
+    exit 1
+fi
+
+echo "[INFO] Table range: $MIN_ID to $MAX_ID" | tee -a $LOG_FILE
+
+CURRENT=$MIN_ID
+
+while [ $CURRENT -le $MAX_ID ]; do
+    END=$((CURRENT + CHUNK_SIZE - 1))
+
+    echo "[INFO] Processing chunk: $CURRENT → $END" | tee -a $LOG_FILE
+
+    CSV_FILE="/tmp/${TABLE_NAME}_${CURRENT}_${END}.csv"
+
+    # Export chunk from MSSQL
+    sqlcmd -S $MSSQL_HOST,$MSSQL_PORT -d $MSSQL_DB -U $MSSQL_USER -P $MSSQL_PASS -Q "
+        SET NOCOUNT ON;
+        SELECT * 
+        FROM $TABLE_NAME
+        WHERE $PRIMARY_KEY BETWEEN $CURRENT AND $END;
+    " -s"," -W -w 999999 > $CSV_FILE
+
+    if [ ! -s "$CSV_FILE" ]; then
+        echo "[WARN] Empty chunk $CURRENT → $END, skipping." | tee -a $LOG_FILE
+        CURRENT=$((END + 1))
+        continue
+    fi
+
+    # Load into MySQL
+    mysql --local-infile=1 -h $MYSQL_HOST -P $MYSQL_PORT -u $MYSQL_USER -p$MYSQL_PASS $MYSQL_DB -e "
+        LOAD DATA LOCAL INFILE '$CSV_FILE'
+        INTO TABLE $TABLE_NAME
+        FIELDS TERMINATED BY ','
+        LINES TERMINATED BY '\n';
+    "
+
+    echo "[INFO] Imported chunk $CURRENT → $END" | tee -a $LOG_FILE
+
+    rm -f $CSV_FILE
+
+    CURRENT=$((END + 1))
+done
+
+echo "=== Migration completed at $(date) ===" >> $LOG_FILE
